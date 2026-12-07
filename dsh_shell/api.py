@@ -42,6 +42,25 @@ def _open_path(path: Path) -> bool:
         return False
 
 
+def _linux_screen_work_area(screen: Any) -> tuple[int, int, int, int]:
+    """Return a screen's usable rect, i.e. minus desktop panels/taskbars.
+
+    pywebview's ``Screen`` exposes the full ``QScreen.geometry()`` only, so read
+    the underlying Qt screen's ``availableGeometry()`` when it is available.
+    """
+    frame = getattr(screen, "frame", None)
+    available = getattr(frame, "availableGeometry", None)
+    if callable(available):
+        try:
+            rect = available()
+            width, height = int(rect.width()), int(rect.height())
+            if width > 0 and height > 0:
+                return (int(rect.x()), int(rect.y()), width, height)
+        except Exception as error:
+            logger.debug("Could not read available screen geometry: {}", error)
+    return (int(screen.x), int(screen.y), int(screen.width), int(screen.height))
+
+
 def _make_qt_action_bridge(owner: ShellApi) -> Any:
     """Build a QObject whose slots can invoke native window actions on Qt's GUI thread."""
     try:
@@ -61,6 +80,10 @@ def _make_qt_action_bridge(owner: ShellApi) -> Any:
         @Slot(result=bool)
         def start_move(self) -> bool:
             return self._api._qt_start_system_move()
+
+        @Slot(bool, result=bool)
+        def set_maximized(self, maximized: bool) -> bool:
+            return self._api._qt_apply_maximized(maximized)
 
     return _QtWindowActionBridge(owner)
 
@@ -131,7 +154,7 @@ class ShellApi:
         return instances.get(getattr(self._main, "uid", None))
 
     def _linux_geometry(self) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
-        """Read window and available-screen geometry without pywebview waits."""
+        """Read window and screen work-area geometry without pywebview waits."""
         window = self._main
         assert window is not None
         gui = window.gui
@@ -150,10 +173,17 @@ class ShellApi:
             view = self._qt_browser_view()
             rect = getattr(view, "screen", None) if view is not None else None
             if rect is None:
-                rect = gui.QtGui.QGuiApplication.primaryScreen().geometry()
-            screen_bounds = (int(rect.x()), int(rect.y()), int(rect.width()), int(rect.height()))
+                rect = gui.QtGui.QGuiApplication.primaryScreen()
+            work_area = getattr(rect, "availableGeometry", None)
+            bounds = work_area() if callable(work_area) else rect.geometry()
+            screen_bounds = (
+                int(bounds.x()),
+                int(bounds.y()),
+                int(bounds.width()),
+                int(bounds.height()),
+            )
         else:
-            screen_bounds = (int(screen.x), int(screen.y), int(screen.width), int(screen.height))
+            screen_bounds = _linux_screen_work_area(screen)
         return (int(x), int(y), int(width), int(height)), screen_bounds
 
     def _linux_apply_bounds(self, bounds: tuple[int, int, int, int]) -> None:
@@ -167,14 +197,21 @@ class ShellApi:
         gui.resize(width, height, window.uid, FixPoint.NORTH | FixPoint.WEST)
 
     def _linux_set_maximized(self, maximized: bool) -> None:
-        """Deterministic maximize for frameless Qt/XWayland windows.
+        """Maximize through the window manager so desktop panels stay visible.
 
-        Qt's setWindowState/showMaximized are ignored or leave the window
-        iconified on some Wayland/XWayland hosts.  Resizing to the screen and
-        restoring the saved geometry always works for a frameless window.
+        The window manager knows the monitor work area and tracks the native
+        maximized state.  Resizing a frameless window to the full monitor rect
+        instead makes the compositor promote it to fullscreen, which hides
+        panels/taskbars.  The saved-bounds resize remains only as a fallback for
+        hosts where ``setWindowState`` is ignored.
         """
         window = self._main
         if window is None or maximized == self._main_maximized:
+            return
+        if self._qt_set_maximized(maximized):
+            self._main_maximized = maximized
+            self._restore_bounds = None
+            self._maximized_bounds = None
             return
         current, screen = self._linux_geometry()
         if maximized:
@@ -185,11 +222,56 @@ class ShellApi:
         else:
             try:
                 window.restore()
-            except Exception:
-                pass
+            except Exception as error:
+                logger.debug("Could not restore main window: {}", error)
             if self._restore_bounds is not None:
                 self._linux_apply_bounds(self._restore_bounds)
             self._main_maximized = False
+
+    def _qt_set_maximized(self, maximized: bool) -> bool:
+        """Apply window-manager maximize/restore on the Qt GUI thread."""
+        bridge = self._qt_actions
+        if bridge is None:
+            if self._on_qt_gui_thread():
+                return self._qt_apply_maximized(maximized)
+            logger.debug("Native maximize requested before Qt bridge was ready")
+            return False
+        try:
+            from PySide6.QtCore import Q_ARG, Q_RETURN_ARG, QMetaObject, Qt, QThread
+
+            if bridge.thread() is QThread.currentThread():
+                return self._qt_apply_maximized(maximized)
+            result = QMetaObject.invokeMethod(
+                bridge,
+                "set_maximized",
+                Qt.ConnectionType.BlockingQueuedConnection,
+                Q_RETURN_ARG(bool),
+                Q_ARG(bool, bool(maximized)),
+            )
+            return bool(result)
+        except Exception as error:
+            logger.debug("Could not dispatch native maximize: {}", error)
+            return False
+
+    def _qt_apply_maximized(self, maximized: bool) -> bool:
+        """Ask Qt's window manager for the state and report whether it applied.
+
+        Must run on the GUI thread; pywebview routes the state change through
+        ``setWindowState`` on that thread.
+        """
+        window = self._main
+        view = self._qt_browser_view()
+        if window is None or view is None:
+            return False
+        try:
+            if maximized:
+                window.gui.maximize(window.uid)
+            else:
+                window.gui.restore(window.uid)
+            return bool(view.isMaximized()) == bool(maximized)
+        except Exception as error:
+            logger.debug("Could not apply native maximize state: {}", error)
+            return False
 
     # ------------------------------------------------------------------ status
     def boot_state(self) -> dict[str, Any]:

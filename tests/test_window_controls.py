@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from dsh_shell.api import ShellApi, _make_qt_action_bridge
+from dsh_shell.api import ShellApi, _linux_screen_work_area, _make_qt_action_bridge
 
 CHROME_JS = Path(__file__).resolve().parents[1] / "ui" / "chrome.js"
 
@@ -166,3 +166,141 @@ def test_window_action_buttons_use_animated_transition_path() -> None:
     assert 'invokeWindowAction(action, action)' in script
     assert 'invokeWindowAction("toggle_maximize", maximizedState ? "restore" : "maximize")' in script
     assert 'safeCall("main_action", ["toggle_maximize"])' not in script
+
+
+class _FakeMaximizableView:
+    def __init__(self) -> None:
+        self.maximized = False
+
+    def isMaximized(self) -> bool:  # noqa: N802 - Qt spelling
+        return self.maximized
+
+
+class _FakeMaximizeGui:
+    """Qt gui module stand-in that applies window state like pywebview does."""
+
+    def __init__(self, view: _FakeMaximizableView, *, honors_state: bool = True) -> None:
+        self._view = view
+        self.honors_state = honors_state
+        self.calls: list[tuple[str, str]] = []
+
+    def maximize(self, uid: str) -> None:
+        self.calls.append(("maximize", uid))
+        if self.honors_state:
+            self._view.maximized = True
+
+    def restore(self, uid: str) -> None:
+        self.calls.append(("restore", uid))
+        if self.honors_state:
+            self._view.maximized = False
+
+
+def _api_with_maximizable_window(*, honors_state: bool = True) -> tuple[ShellApi, _FakeMaximizeGui]:
+    view = _FakeMaximizableView()
+    gui = _FakeMaximizeGui(view, honors_state=honors_state)
+    api = ShellApi(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+    api._main = SimpleNamespace(uid="main", gui=gui)
+    api._qt_browser_view = lambda: view  # type: ignore[method-assign]
+    return api, gui
+
+
+def test_qt_apply_maximized_reports_the_window_manager_state() -> None:
+    api, gui = _api_with_maximizable_window()
+
+    assert api._qt_apply_maximized(True) is True
+    assert gui.calls == [("maximize", "main")]
+    assert api._qt_apply_maximized(False) is True
+    assert gui.calls == [("maximize", "main"), ("restore", "main")]
+
+
+def test_qt_apply_maximized_reports_when_the_window_manager_ignores_it() -> None:
+    api, _ = _api_with_maximizable_window(honors_state=False)
+
+    assert api._qt_apply_maximized(True) is False
+
+
+def test_linux_maximize_delegates_to_the_window_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = ShellApi(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+    api._main = SimpleNamespace(uid="main")
+    calls: list[Any] = []
+    monkeypatch.setattr(api, "_qt_set_maximized", lambda maximized: calls.append(("wm", maximized)) or True)
+    monkeypatch.setattr(api, "_linux_apply_bounds", lambda bounds: calls.append(("bounds", bounds)))
+
+    api._linux_set_maximized(True)
+    assert api._main_maximized is True
+    api._linux_set_maximized(False)
+    assert api._main_maximized is False
+    assert calls == [("wm", True), ("wm", False)]
+
+
+def test_linux_maximize_falls_back_to_the_screen_work_area(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = ShellApi(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+    api._main = SimpleNamespace(uid="main")
+    calls: list[Any] = []
+    monkeypatch.setattr(api, "_qt_set_maximized", lambda maximized: False)
+    monkeypatch.setattr(api, "_linux_apply_bounds", lambda bounds: calls.append(bounds))
+    monkeypatch.setattr(
+        api,
+        "_linux_geometry",
+        lambda: ((10, 20, 900, 600), (0, 32, 2560, 1408)),
+    )
+
+    api._linux_set_maximized(True)
+
+    assert api._main_maximized is True
+    assert api._restore_bounds == (10, 20, 900, 600)
+    assert calls == [(0, 32, 2560, 1408)]
+
+
+def test_native_maximize_is_marshalled_to_the_gui_thread() -> None:
+    qtcore = pytest.importorskip("PySide6.QtCore")
+    app = qtcore.QCoreApplication.instance() or qtcore.QCoreApplication([])
+    view = _FakeMaximizableView()
+    gui = _FakeMaximizeGui(view)
+    api = ShellApi(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+    api._main = SimpleNamespace(uid="main", gui=gui)
+    api._qt_browser_view = lambda: view  # type: ignore[method-assign]
+    api._qt_actions = _make_qt_action_bridge(api)
+    results: list[bool] = []
+
+    def call_from_worker() -> None:
+        results.append(api._qt_set_maximized(True))
+
+    worker = threading.Thread(target=call_from_worker, name="pywebview-js-api")
+    worker.start()
+    qtcore.QTimer.singleShot(2000, app.quit)
+    app.exec()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert results == [True]
+    assert gui.calls == [("maximize", "main")]
+    assert view.maximized is True
+
+
+def test_linux_screen_work_area_excludes_panels_when_qt_reports_it() -> None:
+    frame = SimpleNamespace(
+        availableGeometry=lambda: SimpleNamespace(
+            x=lambda: 0,
+            y=lambda: 32,
+            width=lambda: 2560,
+            height=lambda: 1408,
+        )
+    )
+    screen = SimpleNamespace(
+        x=0,
+        y=0,
+        width=2560,
+        height=1440,
+        frame=frame,
+    )
+
+    assert _linux_screen_work_area(screen) == (0, 32, 2560, 1408)
+
+    plain = SimpleNamespace(x=0, y=0, width=2560, height=1440)
+
+    assert _linux_screen_work_area(plain) == (0, 0, 2560, 1440)
